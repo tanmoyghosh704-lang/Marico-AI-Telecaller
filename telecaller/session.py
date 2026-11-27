@@ -1,0 +1,293 @@
+"""One outbound call: retailer, guard rails, order, outcomes, audit trail.
+
+Every public method here is a TOOL the LLM can call (see tools.py). Tools return
+plain dicts; errors come back as {"ok": False, "error": ...} so the model can
+recover in conversation instead of crashing.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from . import config
+from .catalog import match_products
+from .data import DataStore, Retailer, load_store
+from .inventory import Inventory
+from .order import Order, OrderError
+from .quantity import normalize
+from .recommender import recommendations, substitutes
+
+
+class CallBlocked(Exception):
+    """Raised when policy forbids placing the call at all (e.g. Do-Not-Call)."""
+
+
+@dataclass
+class CallSession:
+    retailer: Retailer
+    store: DataStore
+    inventory: Inventory
+    persist: bool = True
+    output_dir: Path = config.OUTPUT_DIR
+    call_id: str = field(default_factory=lambda: f"CALL-{datetime.now():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}")
+    language: str = ""
+    identity: str = "unverified"  # unverified | verified | wrong_person
+    order: Order | None = None
+    events: list[dict] = field(default_factory=list)  # callbacks, complaints, escalations, DNC, insights
+    trace: list[dict] = field(default_factory=list)  # every tool call, for the UI and audit
+    cross_sell_offered: list[str] = field(default_factory=list)
+    outcome: str | None = None
+    summary: str = ""
+    ended: bool = False
+    language_switches: list[str] = field(default_factory=list)
+
+    # ------------------------------------------------------------ lifecycle
+    @classmethod
+    def start(cls, retailer_id: str, store: DataStore | None = None, inventory: Inventory | None = None,
+              persist: bool = True, override_language: str | None = None, allow_dnc: bool = False) -> "CallSession":
+        store = store or load_store()
+        r = store.retailer(retailer_id)
+        if r.do_not_call and not allow_dnc:
+            raise CallBlocked(f"{r.retailer_id} ({r.name}) has Do_Not_Call_Flag = Yes. The call is not placed.")
+        s = cls(retailer=r, store=store, inventory=inventory or Inventory(store), persist=persist)
+        s.language = override_language or r.language
+        s.order = Order(retailer=r, store=store, inventory=s.inventory, call_id=s.call_id)
+        return s
+
+    @property
+    def speech_language(self) -> str:
+        """Language actually used for TTS (Assamese falls back, see config)."""
+        return config.TTS_LANGUAGE_FALLBACK.get(self.language, self.language)
+
+    def _event(self, kind: str, **data) -> dict:
+        ev = {
+            "event_id": f"EV-{uuid.uuid4().hex[:8]}",
+            "type": kind,
+            "call_id": self.call_id,
+            "retailer_id": self.retailer.retailer_id,
+            "distributor_id": self.retailer.distributor_id,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            **data,
+        }
+        self.events.append(ev)
+        if self.persist:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.output_dir / "events.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        return ev
+
+    def _require_verified(self) -> dict | None:
+        if self.identity == "wrong_person":
+            return {"ok": False, "error": "Wrong person on the line. Do not share any retailer or order details. Apologise and end the call."}
+        if self.identity != "verified":
+            return {"ok": False, "error": "Identity not verified yet. First confirm you are speaking with someone from "
+                                            f"{self.retailer.name}, {self.retailer.city}, then call verify_identity."}
+        return None
+
+    # ------------------------------------------------------------ tools: identity & context
+    def verify_identity(self, is_correct_retailer: bool, note: str = "") -> dict:
+        if is_correct_retailer:
+            self.identity = "verified"
+            return {"ok": True, "verified": True, "next": "Call get_retailer_context, then ask if it is a good time to talk."}
+        self.identity = "wrong_person"
+        self._event("wrong_contact", note=note)
+        return {"ok": True, "verified": False,
+                "instruction": "Do NOT reveal any purchase history, order or business details. Apologise politely and end the call (end_call outcome=wrong_number)."}
+
+    def get_retailer_context(self) -> dict:
+        if err := self._require_verified():
+            return err
+        r = self.retailer
+        recs = recommendations(self.store, self.inventory, r, set(self.cross_sell_offered))
+        return {
+            "ok": True,
+            "retailer": {
+                "retailer_id": r.retailer_id, "name": r.name, "address_as": r.address_as, "city": r.city,
+                "outlet_type": r.outlet_type, "segment": r.segment, "distributor_id": r.distributor_id,
+                "preferred_language": r.language, "preferred_brands": list(r.preferred_brands),
+                "purchase_frequency_days": r.purchase_frequency_days, "typical_order_value_inr": r.typical_order_value,
+                "calling_window": r.calling_window,
+            },
+            "recommendations": recs,
+            "open_issues": [e for e in self.events if e["type"] in {"complaint", "escalation"}],
+        }
+
+    def get_recommendations(self) -> dict:
+        if err := self._require_verified():
+            return err
+        return {"ok": True, **recommendations(self.store, self.inventory, self.retailer, set(self.cross_sell_offered))}
+
+    # ------------------------------------------------------------ tools: catalogue & stock
+    def find_products(self, query: str) -> dict:
+        status, products, parsed = match_products(self.store, query)
+        bought = {h.sku_id: h for h in self.store.history_for(self.retailer.retailer_id)} if self.identity == "verified" else {}
+        cands = []
+        for p in products[:6]:
+            avail = self.inventory.available(self.retailer.distributor_id, p.sku_id)
+            c = {
+                "sku_id": p.sku_id, "product": p.name, "pack_size": p.pack_size, "selling_unit": p.selling_unit,
+                "billing_price_inr": p.price, "mrp_inr": p.mrp, "retailer_margin_inr": p.retailer_margin,
+                "available_units": avail, "in_stock": avail > 0,
+            }
+            if p.sku_id in bought:
+                c["retailer_usually_buys"] = True
+                c["last_qty"] = bought[p.sku_id].last_qty
+            cands.append(c)
+        cands.sort(key=lambda c: (not c.get("retailer_usually_buys", False), not c["in_stock"]))
+        instruction = {
+            "exact": "Use this sku_id.",
+            "ambiguous": "Several SKUs match. Ask the retailer which one (name the options briefly). Do not pick for them.",
+            "size_not_available": "That pack size does not exist. Tell them the available pack sizes and ask.",
+            "not_found": "No matching Marico product in the catalogue. Ask them to repeat or describe it; do not invent products.",
+        }[status]
+        out = {"ok": status in {"exact", "ambiguous", "size_not_available"}, "match": status, "candidates": cands, "instruction": instruction}
+        oos = [c for c in cands if not c["in_stock"]]
+        if status == "exact" and oos:
+            out["substitutes"] = substitutes(self.store, self.inventory, self.retailer.distributor_id, oos[0]["sku_id"])
+            out["instruction"] = "This SKU is OUT OF STOCK. Say so honestly and offer at most one substitute from 'substitutes', without pressure."
+        return out
+
+    def check_stock(self, sku_id: str) -> dict:
+        if sku_id not in self.store.products:
+            return {"ok": False, "error": f"Unknown sku_id {sku_id}. Use find_products first."}
+        p = self.store.product(sku_id)
+        avail = self.inventory.available(self.retailer.distributor_id, sku_id)
+        out = {"ok": True, "sku_id": sku_id, "product": p.label, "distributor_id": self.retailer.distributor_id,
+               "available_units": avail, "status": self.inventory.status(self.retailer.distributor_id, sku_id),
+               "snapshot_date": config.REFERENCE_DATE.isoformat()}
+        if avail <= 20:
+            out["substitutes"] = substitutes(self.store, self.inventory, self.retailer.distributor_id, sku_id)
+        return out
+
+    # ------------------------------------------------------------ tools: order
+    def set_order_item(self, sku_id: str, quantity: float, unit: str = "piece", mode: str = "set",
+                       source: str = "retailer_request") -> dict:
+        if err := self._require_verified():
+            return err
+        if sku_id not in self.store.products:
+            return {"ok": False, "error": f"Unknown sku_id {sku_id}. Resolve it with find_products first."}
+        p = self.store.product(sku_id)
+        q = normalize(p, quantity, unit)
+        if not q.ok:
+            return {"ok": False, "needs_clarification": True, "error": q.question}
+        units = q.units
+        current = self.order.lines.get(sku_id).quantity_units if sku_id in self.order.lines else 0
+        if mode == "add":
+            units = current + units
+        elif mode == "subtract":
+            units = current - units
+            if units <= 0:
+                return self.remove_order_item(sku_id)
+        if source == "cross_sell" and sku_id not in self.cross_sell_offered:
+            self.cross_sell_offered.append(sku_id)
+        try:
+            line = self.order.set_quantity(p, units, source)
+        except OrderError as e:
+            out = {"ok": False, "error": str(e), "available_units": self.inventory.available(self.retailer.distributor_id, sku_id)}
+            if out["available_units"] == 0:
+                out["substitutes"] = substitutes(self.store, self.inventory, self.retailer.distributor_id, sku_id)
+            return out
+        return {"ok": True, "line": line.to_dict(), "conversion": q.note, "order": self.order.summary(),
+                "note": "Order changed; it must be read back again before confirmation." if self.order.read_back_count else ""}
+
+    def log_cross_sell_offer(self, sku_id: str, accepted: bool) -> dict:
+        if sku_id not in self.cross_sell_offered:
+            self.cross_sell_offered.append(sku_id)
+        self._event("cross_sell_offer", sku_id=sku_id, accepted=bool(accepted))
+        return {"ok": True, "offers_this_call": len(self.cross_sell_offered),
+                "instruction": "Do not offer another cross-sell on this call." if len(self.cross_sell_offered) >= config.MAX_CROSS_SELL_PER_CALL else ""}
+
+    def remove_order_item(self, sku_id: str) -> dict:
+        try:
+            self.order.remove(sku_id)
+        except OrderError as e:
+            return {"ok": False, "error": str(e)}
+        return {"ok": True, "order": self.order.summary()}
+
+    def read_back_order(self) -> dict:
+        try:
+            return {"ok": True, **self.order.read_back()}
+        except OrderError as e:
+            return {"ok": False, "error": str(e)}
+
+    def confirm_order(self, retailer_confirmation: str) -> dict:
+        if err := self._require_verified():
+            return err
+        try:
+            rec = self.order.confirm(retailer_confirmation)
+        except OrderError as e:
+            return {"ok": False, "error": str(e)}
+        if self.persist:
+            d = self.output_dir / "orders"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{rec['order_id']}.json").write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
+        if rec["flags"]:
+            self._event("order_review", order_id=rec["order_id"], flags=rec["flags"])
+        return {"ok": True, "order_id": rec["order_id"], "order_value_inr": rec["order_value_inr"],
+                "instruction": "Thank the retailer, mention delivery will come from their distributor, and close the call."}
+
+    # ------------------------------------------------------------ tools: outcomes
+    def schedule_callback(self, preferred_time: str, reason: str = "") -> dict:
+        ev = self._event("callback", preferred_time=preferred_time, reason=reason,
+                         retailer_preferred_window=self.retailer.calling_window)
+        return {"ok": True, "callback_id": ev["event_id"], "instruction": "Confirm the callback time, do not push for an order, close politely."}
+
+    def log_complaint(self, category: str, details: str, sku_ids: list[str] | None = None) -> dict:
+        ev = self._event("complaint", category=category, details=details, sku_ids=sku_ids or [],
+                         routed_to=f"Distributor {self.retailer.distributor_id} + area sales representative", sla_hours=24)
+        return {"ok": True, "ticket_id": ev["event_id"], "sla_hours": 24,
+                "instruction": "Apologise, give the ticket number, say the sales representative will resolve it within 24 hours. "
+                               "Then ask (once) if they still want to place today's order."}
+
+    def escalate_to_human(self, reason: str, details: str = "") -> dict:
+        ev = self._event("escalation", reason=reason, details=details, assigned_to="Area sales representative", sla_hours=4)
+        return {"ok": True, "ticket_id": ev["event_id"],
+                "instruction": "Tell them a sales representative will call back (within 4 working hours). Do not obstruct."}
+
+    def update_do_not_call(self, note: str = "") -> dict:
+        ev = self._event("do_not_call", note=note)
+        return {"ok": True, "event_id": ev["event_id"], "instruction": "Confirm they will not be called again, apologise for the disturbance, end the call."}
+
+    def log_market_insight(self, insight_type: str, details: str, brand: str = "") -> dict:
+        ev = self._event("market_insight", insight_type=insight_type, details=details, brand=brand)
+        return {"ok": True, "event_id": ev["event_id"]}
+
+    def set_language(self, language: str) -> dict:
+        language = language.strip().title()
+        if language not in config.LANGUAGE_CODES:
+            return {"ok": False, "error": f"Unsupported language {language}. Supported: {', '.join(config.LANGUAGE_CODES)}"}
+        if language != self.language:
+            self.language_switches.append(f"{self.language}->{language}")
+            self.language = language
+        return {"ok": True, "language": language, "instruction": f"Continue the SAME conversation in {language}; keep the order and context."}
+
+    def end_call(self, outcome: str, summary: str = "") -> dict:
+        self.outcome, self.summary, self.ended = outcome, summary, True
+        if self.order.status not in {"CONFIRMED"} and self.order.lines:
+            self.order.cancel()
+        if self.persist:
+            d = self.output_dir / "calls"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{self.call_id}.json").write_text(json.dumps(self.call_record(), indent=2, ensure_ascii=False), encoding="utf-8")
+        return {"ok": True, "instruction": "Say a short goodbye. Do not ask further questions."}
+
+    # ------------------------------------------------------------ reporting
+    def call_record(self) -> dict:
+        return {
+            "call_id": self.call_id,
+            "retailer_id": self.retailer.retailer_id,
+            "retailer_name": self.retailer.name,
+            "distributor_id": self.retailer.distributor_id,
+            "language_final": self.language,
+            "language_switches": self.language_switches,
+            "identity": self.identity,
+            "outcome": self.outcome,
+            "summary": self.summary,
+            "order": self.order.record() if self.order.status == "CONFIRMED" else self.order.summary(),
+            "order_history": self.order.history,
+            "events": self.events,
+            "tool_calls": len(self.trace),
+        }

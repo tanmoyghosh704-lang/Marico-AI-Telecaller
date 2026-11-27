@@ -1,0 +1,3 @@
+# Real-time voice agent (LiveKit Agents + Sarvam). Install on your laptop, not on Streamlit Cloud.
+-r requirements.txt
+livekit-agents[sarvam,openai,silero]~=1.9
