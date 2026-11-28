@@ -91,5 +91,3 @@ voice_agent.py     LiveKit real-time voice agent
 tests/             offline tests
 data/              the supplied Excel workbook
 ```
-
-All data is the synthetic workbook supplied with the challenge. No real calls are made.
