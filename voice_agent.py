@@ -94,6 +94,11 @@ async def entrypoint(ctx: JobContext) -> None:
 
     session = AgentSession(stt=stt, llm=make_llm(), tts=tts, vad=ctx.proc.userdata["vad"], max_tool_steps=config.MAX_TOOL_STEPS)
 
+    @session.on("user_input_transcribed")
+    def _heard(ev) -> None:  # what the retailer really said: lets the engine verify opt-out requests
+        if getattr(ev, "is_final", True) and getattr(ev, "transcript", ""):
+            call.hear(ev.transcript)
+
     async def on_shutdown() -> None:
         if not call.ended:
             call.end_call("no_order", "Line disconnected")
@@ -102,7 +107,7 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(on_shutdown)
     log.info("Calling %s (%s, %s), speaking %s", call.retailer.name, call.retailer.city, call.retailer.retailer_id, call.speech_language)
     await session.start(room=ctx.room, agent=agent, record=False)
-    await session.generate_reply(instructions=CALL_START_NOTE)
+    await session.generate_reply(instructions=CALL_START_NOTE, tool_choice="none")  # greeting only, no tools
 
 
 if __name__ == "__main__":

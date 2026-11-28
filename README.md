@@ -85,8 +85,8 @@ flowchart LR
 ## Quick start (Windows PowerShell; macOS/Linux similar)
 
 ```powershell
-git clone https://github.com/<you>/marico-ai-telecaller.git
-cd marico-ai-telecaller
+git clone https://github.com/tanmoyghosh704-lang/Marico-AI-Telecaller.git
+cd Marico-AI-Telecaller
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt

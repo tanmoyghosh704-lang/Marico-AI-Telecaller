@@ -72,3 +72,82 @@ def test_language_switch_rebuilds_prompt():
     a.start()
     a.respond("Can we talk in English?")
     assert s.language == "English" and "speak English" in a.messages[0]["content"]
+
+
+def test_llm_retries_rate_limit(monkeypatch):
+    from types import SimpleNamespace as NS
+    from telecaller import llm
+
+    class Busy(Exception):  # stands in for openai.RateLimitError (constructor differs across SDK versions)
+        response = NS(headers={"retry-after": "1"})
+
+    monkeypatch.setattr(llm, "_RETRYABLE", (Busy,))
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def create(**kw):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise Busy("Rate limit exceeded")
+        return "ok"
+
+    client = NS(chat=NS(completions=NS(create=create)))
+    assert llm.chat(client, model="m", messages=[]) == "ok"
+    assert calls["n"] == 3
+
+
+def test_human_request_adds_escalation_note():
+    from tests.fake_llm import ScriptedLLM, msg
+    store = load_store()
+    s = CallSession.start("R064", store=store, persist=False)
+    agent = TelecallerAgent(s, client=ScriptedLLM([msg("Namaste"), msg("Ji, ek sales representative aapko call karega.")]))
+    agent.start()
+    agent.respond("Mujhe apne regular sales representative se baat karni hai, computer se nahi.")
+    last_user = [m for m in agent.messages if m["role"] == "user"][-1]["content"]
+    assert "escalate_to_human" in last_user            # the model is told to escalate
+    assert agent.transcript[1]["text"].startswith("Mujhe")  # but the transcript keeps the retailer's own words
+    assert "SYSTEM NOTE" not in agent.transcript[1]["text"]
+
+
+def test_box_is_never_booked_as_pieces():
+    from tests.fake_llm import ScriptedLLM, msg, tc
+    store = load_store()
+    s = CallSession.start("R083", store=store, persist=False)
+    script = [msg("Namaste"),
+              msg(tool_calls=[tc(1, "set_order_item", {"sku_id": "P001", "quantity": 2, "unit": "piece"})]),  # model wrongly says piece
+              msg("Ji, ek box mein kitne piece hote hain?")]
+    agent = TelecallerAgent(s, client=ScriptedLLM(script))
+    agent.start()
+    turn = agent.respond("Mujhe 2 box Parachute 500 ml chahiye.")
+    assert "P001" not in s.order.lines                     # nothing was booked
+    assert turn.tool_calls[0]["result"].get("ok") is False  # tool asked for clarification instead
+
+
+def test_market_info_and_no_order_notes():
+    from tests.fake_llm import ScriptedLLM, msg
+    s = CallSession.start("R041", store=load_store(), persist=False)
+    agent = TelecallerAgent(s, client=ScriptedLLM([msg("Namaste"), msg("Ji, theek hai.")]))
+    agent.start()
+    agent.respond("Shop poori tarah stocked hai, aur Dabur coconut oil pe 10% extra margin de raha hai.")
+    sent = [m for m in agent.messages if m["role"] == "user"][-1]["content"]
+    assert "log_market_insight" in sent and "do not need an order" in sent
+
+
+def test_cross_sell_offer_is_logged_even_if_model_forgets():
+    from tests.fake_llm import ScriptedLLM, msg, tc
+    from telecaller.recommender import recommendations
+    store = load_store()
+    s = CallSession.start("R099", store=store, persist=False)
+    cand = recommendations(store, s.inventory, s.retailer, set())["cross_sell"]
+    name = store.product(cand["sku_id"]).name
+    script = [msg("Namaste"),
+              msg(tool_calls=[tc(1, "verify_identity", {"is_correct_retailer": True})]),
+              msg(f"Ek aur cheez: {name} achha chalta hai, 4 rakh lun?"),
+              msg(tool_calls=[tc(2, "read_back_order", {})]),
+              msg("Theek hai.")]
+    agent = TelecallerAgent(s, client=ScriptedLLM(script))
+    agent.start()
+    agent.respond("Haan ji, Modern Daily Needs bol raha hoon.")  # model verifies, then pitches the cross-sell in speech
+    agent.respond("Nahi chahiye.")                               # model goes to read-back without logging the offer
+    offers = [e for e in s.events if e["type"] == "cross_sell_offer"]
+    assert len(offers) == 1 and offers[0]["sku_id"] == cand["sku_id"] and offers[0]["accepted"] is False

@@ -144,3 +144,28 @@ def test_tool_specs_dispatch_names(store):
     assert dispatch(s, "find_products", '{"query": "Parachute 500 ml"}')["match"] == "exact"
     assert not dispatch(s, "find_products", "not json")["ok"]
     assert not dispatch(s, "nope", "{}")["ok"]
+
+
+def test_do_not_call_needs_an_actual_opt_out():
+    s = CallSession.start("R047", persist=False)
+    s.hear("Mujhe is baar kuch nahi chahiye, interest nahi hai.")
+    assert s.update_do_not_call("x")["ok"] is False          # "not interested today" is not an opt-out
+    assert not [e for e in s.events if e["type"] == "do_not_call"]
+    s.hear("Mujhe dobara call mat karna.")
+    assert s.update_do_not_call("x")["ok"] is True
+
+
+def test_change_after_read_back_forces_a_fresh_read_back():
+    from telecaller.scenarios import reread_rule_held
+    from telecaller.tools import dispatch
+    s = CallSession.start("R042", persist=False)
+    for name, args in [("verify_identity", {"is_correct_retailer": True}),
+                       ("set_order_item", {"sku_id": "P001", "quantity": 10, "unit": "piece"}),
+                       ("read_back_order", {}),
+                       ("set_order_item", {"sku_id": "P005", "quantity": 8, "unit": "piece"})]:
+        dispatch(s, name, args)
+    assert reread_rule_held(s) is False                               # changed after read-back, not re-read
+    assert dispatch(s, "confirm_order", {"retailer_confirmation": "haan"})["ok"] is False
+    dispatch(s, "read_back_order", {})
+    assert reread_rule_held(s) is True
+    assert dispatch(s, "confirm_order", {"retailer_confirmation": "haan confirm"})["ok"] is True

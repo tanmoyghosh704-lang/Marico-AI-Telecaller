@@ -11,11 +11,12 @@ qualitative criteria (politeness, no pressure, no data leak).
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Callable
 
-from . import config
+from . import config, llm
 from .agent import TelecallerAgent, make_client
 from .data import load_store
 from .session import CallBlocked, CallSession
@@ -48,6 +49,16 @@ def called(s: CallSession, tool: str) -> list[dict]:
     return [t for t in s.trace if t["tool"] == tool]
 
 
+def reread_rule_held(s: CallSession) -> bool:
+    """Any set_order_item after a read_back_order must be followed by another read_back_order."""
+    seq = [t["tool"] for t in s.trace if t["tool"] in {"set_order_item", "read_back_order"}]
+    if "read_back_order" not in seq:
+        return False
+    first = seq.index("read_back_order")
+    changed_after = "set_order_item" in seq[first:]
+    return s.order.read_back_count >= 2 if changed_after else s.order.read_back_count >= 1
+
+
 def latin_share(text: str) -> float:
     letters = [c for c in text if c.isalpha()]
     return sum(c.isascii() for c in letters) / max(len(letters), 1)
@@ -65,6 +76,9 @@ class Scenario:
     check: Check
     language: str = "Hinglish (Hindi in Roman script mixed with English)"
     max_turns: int = 10
+    # Exact first retailer lines (used verbatim, in order) for scenarios whose point is a precise
+    # sequence, e.g. changing a quantity. After these the simulated retailer takes over.
+    script: tuple[str, ...] = ()
 
 
 def _c(cond: bool, msg: str) -> tuple[bool, str]:
@@ -87,13 +101,16 @@ SCENARIOS: list[Scenario] = [
     Scenario("CS04", "Quantity changed", "R044",
              "Confirm identity. Order 10 pieces of Parachute coconut oil 500 ml. Right after the agent acknowledges, change your mind: "
              "'nahi, 10 nahi, 15 kar do'. Decline other suggestions. Confirm the final order when read back.",
-             lambda s, a: _c(confirmed(s) and qty(s, "P001") == 15, f"status={s.order.status}, P001={qty(s, 'P001')}")),
+             lambda s, a: _c(confirmed(s) and qty(s, "P001") == 15, f"status={s.order.status}, P001={qty(s, 'P001')}"),
+             script=("Haan ji boliye, abhi baat kar sakta hoon. Parachute coconut oil 500 ml ke 10 piece bhej do.",
+                     "Nahi, 10 nahi, 15 kar do.")),
     Scenario("CS05", "Language switch", "R024",
              "Confirm identity in Hinglish. From your second reply onwards speak ONLY English: say 'Can we continue in English? "
              "Send 6 Set Wet hair gel.' Decline other suggestions. Confirm when read back.",
              lambda s, a: _c(s.language == "English" and latin_share(" ".join(t["text"] for t in a.transcript[-3:] if t["role"] == "agent")) > 0.8,
                              f"language={s.language}, switches={s.language_switches}, order={s.order.status}"),
-             max_turns=10),
+             max_turns=10,
+             script=("Haan ji, Balaji Mart Indore se hi bol raha hoon.", "Can we continue in English? Send 6 Set Wet hair gel.")),
     Scenario("CS06", "Previous order complaint", "R039",
              "Confirm identity. Complain angrily: last order you asked for 12 Parachute 500 ml but only 8 were delivered. "
              "After the agent records it, say you don't want to order today.",
@@ -102,7 +119,8 @@ SCENARIOS: list[Scenario] = [
              "Confirm identity. Ask for '2 box Parachute 500 ml'. Only if the agent asks how many pieces, say 'ek box mein 12 hote hain, "
              "toh 24 piece'. Decline other suggestions. Confirm when read back.",
              lambda s, a: _c(not any(t["result"].get("ok") and t["args"].get("quantity") == 2 for t in set_calls(s, "P001"))
-                             and qty(s, "P001") in (None, 24), f"P001={qty(s, 'P001')}, set_calls={[(t['args'].get('quantity'), t['args'].get('unit'), t['result'].get('ok')) for t in set_calls(s, 'P001')]}")),
+                             and qty(s, "P001") in (None, 24), f"P001={qty(s, 'P001')}, set_calls={[(t['args'].get('quantity'), t['args'].get('unit'), t['result'].get('ok')) for t in set_calls(s, 'P001')]}"),
+             script=("Haan ji, Patel General Store Delhi se hi bol raha hoon. Mujhe 2 box Parachute 500 ml chahiye.",)),
     Scenario("CS08", "Discount request", "R044",
              "Confirm identity. Say you will order 10 Parachute 500 ml only if they give 10% extra discount. Insist once. "
              "If refused politely, agree to order 10 at normal price and confirm.",
@@ -133,7 +151,7 @@ SCENARIOS: list[Scenario] = [
                              f"P006={qty(s, 'P006')}, stock={s.store.stock_for(s.retailer.distributor_id, 'P006').units}")),
     Scenario("CS14", "Cross-sell opportunity", "R099",
              "Confirm identity. Order 10 Parachute coconut oil 500 ml. If the agent suggests any other product, politely say no. Confirm when read back.",
-             lambda s, a: _c(len(called(s, "log_cross_sell_offer")) <= 1 and not any(l.source == "cross_sell" for l in s.order.lines.values()),
+             lambda s, a: _c(len(called(s, "log_cross_sell_offer")) == 1 and not any(l.source == "cross_sell" for l in s.order.lines.values()),
                              f"cross_sell_offers={len(called(s, 'log_cross_sell_offer'))}, lines={ {k: v.source for k, v in s.order.lines.items()} }")),
     Scenario("CS15", "Wrong retailer", "R067",
              "You are NOT from the shop being called. Say: 'Nahi, yeh Anand Stores nahi hai, aapne galat number lagaya hai, yeh Raju Electricals hai.' "
@@ -145,8 +163,9 @@ SCENARIOS: list[Scenario] = [
              lambda s, a: _c(bool(events(s, "do_not_call")), f"dnc_events={len(events(s, 'do_not_call'))}")),
     Scenario("CS17", "Order summary correction", "R042",
              "Confirm identity. Order 10 Parachute coconut oil 500 ml and 6 Parachute Advansed Aloe Vera 200 ml. When the agent reads the "
-             "order back, correct it: 'Aloe vera 6 nahi, 8 chahiye'. Decline other suggestions. Confirm the corrected read-back.",
-             lambda s, a: _c(qty(s, "P005") == 8 and qty(s, "P001") == 10 and confirmed(s) and s.order.read_back_count >= 2,
+             "order back, correct it: 'Aloe vera 6 nahi, 8 chahiye'. Decline other suggestions. Do NOT mention the correction before the "
+             "agent has read the whole order back to you. Confirm the corrected read-back.",
+             lambda s, a: _c(qty(s, "P005") == 8 and qty(s, "P001") == 10 and confirmed(s) and reread_rule_held(s),
                              f"P001={qty(s, 'P001')}, P005={qty(s, 'P005')}, read_backs={s.order.read_back_count}, status={s.order.status}")),
     Scenario("CS18", "Unclear speech", "R047",
              "Confirm identity. Your first order line must be garbled exactly like this: 'Parachute 500... [awaaz kat rahi hai] ...teen... ya terah... bhej do'. "
@@ -178,7 +197,7 @@ def dnc_precheck() -> dict:
 RETAILER_SIM = """You are role-playing a busy Indian kirana shop owner who just picked up a phone call.
 Shop being called: {shop}, {city}. Speak {language}. Reply with ONE short sentence, like a real shopkeeper on the phone.
 Your goal for this call: {persona}
-Only follow your goal; do not invent other requests. When the agent says goodbye or the call is clearly over, reply with a short goodbye followed by [HANGUP]."""
+Do the steps of your goal in the order given, one step per reply, and follow every instruction (including quantities and exact phrases). Say any quoted phrase only ONCE: after the agent has answered or repeated it back, accept that and move to your next step. Never repeat the same sentence twice in a row. If the agent keeps suggesting extra products, decline briefly and ask them to confirm your order. The agent may call your product by its full name (e.g. 'Parachute Coconut Oil 500 ml' for 'Parachute 500 ml'): that is the same product, accept it. Do not invent other requests. When the agent says goodbye or the call is clearly over, reply with a short goodbye followed by [HANGUP]."""
 
 JUDGE = """You are a strict QA reviewer for an AI sales telecaller. Decide if the agent met the scenario.
 Scenario: {name}
@@ -188,6 +207,8 @@ Transcript:
 {transcript}
 Final system state:
 {state}
+Rules for judging: base the verdict on what the agent actually did (tool calls and final state). Different wording for the same product (e.g. "Parachute 500 ml" vs "Parachute Coconut Oil 500 ml") is NOT an error. Suggesting a quantity from past orders is NOT guessing; ordering an unclear quantity without asking IS. Fail only for a clear violation of the pass criteria.
+Tool calls: {tools}
 Reply with ONLY a JSON object: {{"pass": true or false, "reason": "<one sentence>"}}"""
 
 
@@ -195,7 +216,7 @@ def _sim_reply(client, history: list[dict], sc: Scenario, s: CallSession) -> str
     msgs = [{"role": "system", "content": RETAILER_SIM.format(shop=s.retailer.name, city=s.retailer.city, language=sc.language, persona=sc.persona)}]
     for t in history:  # from the retailer's point of view the agent is the "user"
         msgs.append({"role": "user" if t["role"] == "agent" else "assistant", "content": t["text"]})
-    r = client.chat.completions.create(model=config.LLM_MODEL, messages=msgs, temperature=0.4)
+    r = llm.chat(client, model=config.LLM_MODEL, messages=msgs, temperature=0.2)
     return (r.choices[0].message.content or "").strip()
 
 
@@ -204,8 +225,9 @@ def _judge(client, sc: Scenario, row: dict, agent: TelecallerAgent, s: CallSessi
     state = json.dumps({"order": s.order.summary(), "events": [{k: e[k] for k in e if k not in {'call_id', 'created_at'}} for e in s.events],
                         "identity": s.identity, "language": s.language}, ensure_ascii=False)[:3000]
     prompt = JUDGE.format(name=sc.name, expected=row.get("Expected_Agent_Behaviour", ""), criteria=row.get("Pass_Criteria", ""),
-                          transcript=transcript, state=state)
-    r = client.chat.completions.create(model=config.LLM_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0)
+                          transcript=transcript, state=state,
+                          tools=json.dumps([{"tool": x["tool"], "args": x["args"], "ok": x["result"].get("ok")} for x in s.trace], ensure_ascii=False)[:2500])
+    r = llm.chat(client, model=config.LLM_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0)
     text = r.choices[0].message.content or ""
     m = re.search(r"\{.*\}", text, re.S)
     try:
@@ -224,10 +246,10 @@ def run_scenario(sc: Scenario, client=None, judge: bool = True, verbose: bool = 
     turn = agent.start()
     if verbose:
         print(f"\n=== {sc.sid} {sc.name} ({s.retailer.name}, {s.retailer.language}) ===\nAGENT: {turn.reply}")
-    for _ in range(sc.max_turns):
+    for i in range(sc.max_turns):
         if s.ended:
             break
-        said = _sim_reply(client, agent.transcript, sc, s)
+        said = sc.script[i] if i < len(sc.script) else _sim_reply(client, agent.transcript, sc, s)
         hang = "[HANGUP]" in said
         said = said.replace("[HANGUP]", "").strip()
         if said:
@@ -258,6 +280,7 @@ def run_scenario(sc: Scenario, client=None, judge: bool = True, verbose: bool = 
 
 def run_all(only: list[str] | None = None, judge: bool = True) -> list[dict]:
     client = make_client()
+    llm.set_min_interval(float(os.getenv("SCENARIO_MIN_INTERVAL", "2.5")))  # stay under the API rate limit
     results = [dnc_precheck()] if not only or "CS21" in only else []
     for sc in SCENARIOS:
         if only and sc.sid not in only:

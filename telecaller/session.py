@@ -7,6 +7,7 @@ recover in conversation instead of crashing.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -23,6 +24,12 @@ from .recommender import recommendations, substitutes
 
 class CallBlocked(Exception):
     """Raised when policy forbids placing the call at all (e.g. Do-Not-Call)."""
+
+
+OPT_OUT = re.compile(
+    r"(call\s*(mat|na|nahi|nahin)\b|mat\s*(karna|karo|kijiye|lagana)|dobara|dubara|phir se call|do ?not call|don'?t call|stop calling|"
+    r"never call|no more calls|remove (my|this) number|number (hata|delete|block)|block|dnd|disturb mat|परेशान मत|कॉल मत|कॉल न|फोन मत|"
+    r"दोबारा|नंबर हटा|नंबर डिलीट|कॉल नहीं|call nahi karna)", re.I)
 
 
 @dataclass
@@ -43,6 +50,7 @@ class CallSession:
     summary: str = ""
     ended: bool = False
     language_switches: list[str] = field(default_factory=list)
+    heard: list[str] = field(default_factory=list)  # what the retailer actually said (used to verify opt-outs)
 
     # ------------------------------------------------------------ lifecycle
     @classmethod
@@ -247,7 +255,14 @@ class CallSession:
         return {"ok": True, "ticket_id": ev["event_id"],
                 "instruction": "Tell them a sales representative will call back (within 4 working hours). Do not obstruct."}
 
+    def hear(self, text: str) -> None:
+        self.heard.append(text)
+
     def update_do_not_call(self, note: str = "") -> dict:
+        # Opting a retailer out is permanent, so it needs evidence: "not interested today" is NOT an opt-out.
+        if self.heard and not any(OPT_OUT.search(h) for h in self.heard):
+            return {"ok": False, "error": "The retailer has not asked to stop the calls. Do not mark Do-Not-Call. "
+                    "If they are just not interested today, respect it, close politely and end_call(not_interested)."}
         ev = self._event("do_not_call", note=note)
         return {"ok": True, "event_id": ev["event_id"], "instruction": "Confirm they will not be called again, apologise for the disturbance, end the call."}
 
