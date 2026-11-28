@@ -39,9 +39,30 @@ an order that was not read back).
 | **rapidfuzz** | Matches what the retailer says to an SKU ("Parachute chhota" → which pack?). |
 | **pytest** | Offline tests for the order engine. |
 
-## Run it locally
+## Requirements
 
-Requires Python 3.10+ and a Sarvam API key (https://dashboard.sarvam.ai).
+- **Python 3.10 or newer**
+- **A Sarvam API key** — https://dashboard.sarvam.ai (free credit on signup; the app will not start a call without it)
+- **LiveKit credentials** — only for the real-time voice agent, not needed for the web app
+
+`requirements.txt` (installed by the web app and by Streamlit Cloud):
+
+| Package | Why |
+|---|---|
+| `openai>=1.50` | Client for the chat + tool-calling API. Sarvam is OpenAI-compatible, so the same client works for Sarvam, OpenAI or Gemini. |
+| `pandas>=2.0` | Loads and joins the Excel sheets. |
+| `openpyxl>=3.1` | Lets pandas read the `.xlsx` workbook. |
+| `rapidfuzz>=3.0` | Fuzzy match from what the retailer said to an SKU. |
+| `python-dotenv>=1.0` | Reads the API key from `.env`. |
+| `requests>=2.31` | Calls the Sarvam speech-to-text and text-to-speech endpoints. |
+| `streamlit>=1.41` | The reviewer web app. |
+| `pytest>=8.0` | Runs the offline tests. |
+
+`requirements-voice.txt` adds `livekit-agents[sarvam,openai,silero]~=1.9` for the real-time voice
+agent: the LiveKit runtime, its Sarvam plugin, and Silero for detecting when the retailer has
+stopped speaking. Install it on a laptop, not on Streamlit Cloud.
+
+## Run it locally
 
 ```powershell
 git clone https://github.com/tanmoyghosh704-lang/Marico-AI-Telecaller.git
@@ -91,3 +112,5 @@ voice_agent.py     LiveKit real-time voice agent
 tests/             offline tests
 data/              the supplied Excel workbook
 ```
+
+All data is the synthetic workbook supplied with the challenge. No real calls are made.
