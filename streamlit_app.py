@@ -194,7 +194,7 @@ st.title("Marico AI Telecaller")
 st.caption("An AI sales agent that calls General Trade retailers, recommends from purchase history, checks distributor stock, "
            "captures and confirms the order, and escalates when it should. You play the retailer.")
 
-tab_call, tab_plan, tab_tests, tab_how = st.tabs(["📞 Live call", "📅 Today's call plan", "🧪 Scenario tests", "⚙️ How it works"])
+tab_call, tab_plan, tab_how = st.tabs(["📞 Live call", "📅 Today's call plan", "⚙️ How it works"])
 
 with tab_call:
     if ss.get("start_error"):
@@ -309,24 +309,6 @@ with tab_plan:
     window = st.multiselect("Calling window", sorted(plan.calling_window.unique()))
     view = plan[plan.calling_window.isin(window)] if window else plan
     st.dataframe(view, hide_index=True, use_container_width=True)
-
-with tab_tests:
-    st.subheader("Automated scenario tests (all Call_Scenarios rows + 2 extra)")
-    path = config.OUTPUT_DIR / "scenario_results.json"
-    if path.exists():
-        res = json.loads(path.read_text(encoding="utf-8"))
-        st.metric("Passed", f"{sum(r['passed'] for r in res)}/{len(res)}")
-        st.dataframe(pd.DataFrame([{"ID": r["id"], "Scenario": r["name"], "Result": "✅ PASS" if r["passed"] else "❌ FAIL",
-                                    "System-state evidence": r.get("state_detail") or r.get("detail"),
-                                    "Judge": r.get("judge_reason", "")} for r in sorted(res, key=lambda r: r["id"])]),
-                     hide_index=True, use_container_width=True)
-        for r in sorted(res, key=lambda r: r["id"]):
-            if r.get("transcript"):
-                with st.expander(f"{r['id']} {r['name']}: transcript"):
-                    for t in r["transcript"]:
-                        st.markdown(f"**{'Agent' if t['role'] == 'agent' else 'Retailer'}:** {t['text']}")
-    else:
-        st.info("Run `python -m telecaller scenarios` to generate outputs/scenario_results.json.")
 
 with tab_how:
     st.subheader("How it works")

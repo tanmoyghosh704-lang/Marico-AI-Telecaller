@@ -50,6 +50,13 @@ _NO_ORDER_NOTE = ("\n\n[SYSTEM NOTE: the retailer says they do not need an order
                   "Acknowledge, then ask ONE short question about the market (what is selling, any competitor offers this week) or whether "
                   "they need anything. Do not end the call in the same turn; close with end_call(no_order) after their answer.]")
 
+# "bas / sirf / only these, confirm it": a clear signal to stop working through the replenish list.
+_ONLY_THIS = re.compile(r"(\bbas\b|\bsirf\b|\bkeval\b|\bonly\b|\bjust\b|बस |सिर्फ|केवल)", re.I)
+_ONLY_NOTE_FIRST = ("\n\n[SYSTEM NOTE: the retailer wants only the items already named. Offer NO further replenish items. "
+                    "Make your single cross-sell offer now in one short sentence, then read_back_order.]")
+_ONLY_NOTE_DONE = ("\n\n[SYSTEM NOTE: the retailer wants only the items already named and you have already made your one extra "
+                   "offer. Offer nothing more: call read_back_order now.]")
+
 _MARKUP = re.compile(r"[*_#`>|]+")
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 
@@ -93,6 +100,8 @@ class TelecallerAgent:
         note = _HUMAN_NOTE if (_HUMAN_REQUEST.search(retailer_text) and not already) else ""
         if _MARKET_INFO.search(retailer_text) and not any(e["type"] == "market_insight" for e in self.session.events):
             note += _MARKET_NOTE
+        if _ONLY_THIS.search(retailer_text) and self.session.order.lines:
+            note += _ONLY_NOTE_DONE if self.session.cross_sell_offered else _ONLY_NOTE_FIRST
         if _NO_ORDER.search(retailer_text) and not self.session.order.lines:
             note += _NO_ORDER_NOTE
         return self._run(retailer_text, model_text=retailer_text + note)

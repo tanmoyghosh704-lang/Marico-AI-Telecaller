@@ -4,7 +4,7 @@ An AI sales agent that **calls a General Trade retailer, speaks their language, 
 checks distributor stock, captures and confirms the order, and escalates when it should**. It produces an order record
 ready for the distributor's order system.
 
-> **Try it:** Live app → `<STREAMLIT_URL>` (passcode `<PASSCODE>`) · Demo video → `<VIDEO_URL>` · Slides → `<DRIVE_URL>`
+> **Try it:** Live app → https://marico-ai-telecaller.streamlit.app (passcode `marico2026`) — play the retailer yourself, in text or by voice.
 > All data is the synthetic workbook supplied with the challenge. No real outbound calls are made.
 
 ---
@@ -92,7 +92,7 @@ python -m venv .venv
 pip install -r requirements.txt
 copy .env.example .env          # put your SARVAM_API_KEY in .env
 
-python -m pytest -q             # 22 offline tests, no API key needed
+python -m pytest -q             # 30 offline tests, no API key needed
 python -m telecaller check      # verifies the key + model
 python -m telecaller plan       # today's call list
 python -m telecaller chat --retailer R044 --debug     # you type as the retailer

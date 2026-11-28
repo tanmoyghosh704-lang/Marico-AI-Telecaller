@@ -151,3 +151,18 @@ def test_cross_sell_offer_is_logged_even_if_model_forgets():
     agent.respond("Nahi chahiye.")                               # model goes to read-back without logging the offer
     offers = [e for e in s.events if e["type"] == "cross_sell_offer"]
     assert len(offers) == 1 and offers[0]["sku_id"] == cand["sku_id"] and offers[0]["accepted"] is False
+
+
+def test_only_this_stops_further_offers():
+    from tests.fake_llm import ScriptedLLM, msg, tc
+    s = CallSession.start("R099", store=load_store(), persist=False)
+    script = [msg("Namaste"),
+              msg(tool_calls=[tc(1, "verify_identity", {"is_correct_retailer": True}),
+                              tc(2, "set_order_item", {"sku_id": "P001", "quantity": 10, "unit": "piece"})]),
+              msg("Ji, 10 daal diya."), msg("Theek hai.")]
+    agent = TelecallerAgent(s, client=ScriptedLLM(script))
+    agent.start()
+    agent.respond("10 Parachute coconut oil 500 ml chahiye.")
+    agent.respond("Bas 10 Parachute hi confirm kar dijiye.")
+    sent = [m for m in agent.messages if m["role"] == "user"][-1]["content"]
+    assert "NO further replenish items" in sent
