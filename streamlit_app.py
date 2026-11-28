@@ -20,7 +20,7 @@ from telecaller import config
 from telecaller.agent import TelecallerAgent, make_client
 from telecaller.data import load_store
 from telecaller.inventory import Inventory
-from telecaller.planner import call_plan
+from telecaller.planner import call_plan, window_summary
 from telecaller.recommender import recommendations
 from telecaller.session import CallBlocked, CallSession
 
@@ -306,6 +306,10 @@ with tab_plan:
     c1.metric("Call today", int((plan.decision == "CALL").sum()))
     c2.metric("Wait", int((plan.decision == "WAIT").sum()))
     c3.metric("Skip (Do-Not-Call)", int((plan.decision == "SKIP").sum()))
+    st.markdown("**When: each call sits in the retailer's own preferred window**")
+    st.dataframe(pd.DataFrame(window_summary(plan.to_dict("records"))), hide_index=True, use_container_width=True)
+    st.caption("concurrent_agents_needed = calls x 2.5 min / window length. 5-7 PM is the peak: the same shape at 5 lakh retailers "
+               "is what the scalability plan sizes for.")
     window = st.multiselect("Calling window", sorted(plan.calling_window.unique()))
     view = plan[plan.calling_window.isin(window)] if window else plan
     st.dataframe(view, hide_index=True, use_container_width=True)

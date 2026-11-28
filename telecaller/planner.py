@@ -15,6 +15,23 @@ from .inventory import Inventory
 from .recommender import sku_insights
 
 
+def window_summary(rows: list[dict], minutes_per_call: float = 2.5) -> list[dict]:
+    """Calls per preferred window and the agents needed to fit them in: the staffing answer."""
+    out: dict[str, dict] = {}
+    for r in rows:
+        if r["decision"] != "CALL":
+            continue
+        w = out.setdefault(r["calling_window"], {"calling_window": r["calling_window"], "calls": 0, "expected_value_inr": 0})
+        w["calls"] += 1
+        w["expected_value_inr"] += r["expected_order_value_inr"]
+    for w in out.values():
+        start, end = w["calling_window"].split("-")
+        hours = (int(end[:2]) * 60 + int(end[3:]) - int(start[:2]) * 60 - int(start[3:])) / 60
+        w["window_hours"] = hours
+        w["concurrent_agents_needed"] = max(1, -(-int(w["calls"] * minutes_per_call) // int(hours * 60)))
+    return sorted(out.values(), key=lambda w: w["calling_window"])
+
+
 def call_plan(store: DataStore | None = None) -> list[dict]:
     store = store or load_store()
     inv = Inventory(store)
@@ -48,5 +65,9 @@ def call_plan(store: DataStore | None = None) -> list[dict]:
             "priority": round(call_due * expected) if decision == "CALL" else 0,
             "top_items": ", ".join(s.product for s in due[:3]),
         })
-    rows.sort(key=lambda x: (x["decision"] != "CALL", -x["priority"]))
+    # Sequencing: calls first, grouped by the retailer's own preferred window (earliest first),
+    # highest expected value first inside each window. This is the dialling order for the day.
+    rows.sort(key=lambda x: (x["decision"] != "CALL", x["calling_window"], -x["priority"]))
+    for i, row in enumerate([r for r in rows if r["decision"] == "CALL"], 1):
+        row["call_order"] = i
     return rows

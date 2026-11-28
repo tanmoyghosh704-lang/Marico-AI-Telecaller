@@ -169,3 +169,18 @@ def test_change_after_read_back_forces_a_fresh_read_back():
     dispatch(s, "read_back_order", {})
     assert reread_rule_held(s) is True
     assert dispatch(s, "confirm_order", {"retailer_confirmation": "haan confirm"})["ok"] is True
+
+
+def test_call_plan_is_sequenced_by_window_then_value():
+    from telecaller.planner import call_plan, window_summary
+    rows = call_plan()
+    calls = [r for r in rows if r["decision"] == "CALL"]
+    assert [r["call_order"] for r in calls] == list(range(1, len(calls) + 1))
+    windows = [r["calling_window"] for r in calls]
+    assert windows == sorted(windows)                      # grouped by preferred window
+    for a, b in zip(calls, calls[1:]):                     # highest value first inside a window
+        if a["calling_window"] == b["calling_window"]:
+            assert a["priority"] >= b["priority"]
+    summary = window_summary(rows)
+    assert sum(w["calls"] for w in summary) == len(calls)
+    assert all(w["concurrent_agents_needed"] >= 1 for w in summary)
