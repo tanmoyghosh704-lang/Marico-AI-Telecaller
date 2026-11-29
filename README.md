@@ -6,7 +6,7 @@ distributor stock, captures and confirms the order, and escalates when it should
 **Tanmoy Ghosh · MA25M026 · M.Tech, IIT Madras**
 
 **Live app:** https://marico-ai-telecaller.streamlit.app — passcode `marico2026`
-Pick a retailer, press **Call**, and play the shopkeeper. Please 30 seconds to load the application then speak.
+Pick a retailer, press **Call**, and play the shopkeeper. You can speak with the agent by clicking Call Buttom. (Please 30 seconds to load the application) 
 
 **Slides:** https://drive.google.com/drive/folders/1PNcDWZTqz6n36hFzqeCLElcUs_v6RfuE — solution architecture and scalability approach
 
