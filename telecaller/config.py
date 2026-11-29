@@ -49,6 +49,10 @@ MAX_RECOMMENDATIONS = 3          # items read out on a phone call, more is noise
 MAX_CROSS_SELL_PER_CALL = 1
 ORDER_VALUE_REVIEW_MULTIPLE = 3  # order > 3x typical value -> flag for human review
 MAX_UNITS_PER_LINE = 500         # sanity limit on a single line
+# Mishearing guard ("pandrah" heard as "pachaas"): a quantity above max(4 x usual, 30) is repeated back once.
+UNUSUAL_QTY_MULTIPLE = 4
+UNUSUAL_QTY_MIN = 30
+UNUSUAL_QTY_DEFAULT_USUAL = 10   # for a SKU the shop has never bought
 
 # ---------------------------------------------------------------- LLM
 # Any OpenAI-compatible chat-completions endpoint with tool calling works.

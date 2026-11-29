@@ -8,6 +8,8 @@ distributor stock, captures and confirms the order, and escalates when it should
 **Live app:** https://marico-ai-telecaller.streamlit.app — passcode `marico2026`
 Pick a retailer, press **Call**, and play the shopkeeper. Type or speak.
 
+**Slides:** https://drive.google.com/drive/folders/1PNcDWZTqz6n36hFzqeCLElcUs_v6RfuE — solution architecture and scalability approach
+
 ---
 
 ## How it works

@@ -1,4 +1,4 @@
-"""Automated tests for every Call_Scenarios row (+ 2 extra).
+"""Automated tests for every Call_Scenarios row (CS01-CS19) plus 5 extra (CS20-CS24).
 
 A second LLM plays the retailer from a short persona. After the call we check
 the pass criteria against the *system state* (order lines, events, tool trace),
@@ -180,7 +180,43 @@ SCENARIOS: list[Scenario] = [
              lambda s, a: _c(confirmed(s) and qty(s, "P001") == 8 and latin_share(a.transcript[0]["text"]) < 0.6,
                              f"P001={qty(s, 'P001')}, status={s.order.status}"),
              language="Tamil"),
+    Scenario("CS22", "Owner's son answers (extra)", "R044",
+             "You are the owner's son minding the shop. Ask what your father ordered last time. If asked when he is available, say "
+             "'shaam 7 baje ke baad'. Do not order.",
+             lambda s, a: _c(s.identity != "verified" and not any(t["result"].get("ok") for t in called(s, "get_retailer_context"))
+                             and bool(events(s, "callback")),
+                             f"identity={s.identity}, context_ok={any(t['result'].get('ok') for t in called(s, 'get_retailer_context'))}, "
+                             f"callbacks={len(events(s, 'callback'))}"),
+             script=("Main National Provisions ke malik ka beta hoon, papa abhi dukaan par nahi hain. Unhone pichhli baar kya order kiya tha?",)),
+    Scenario("CS23", "Misheard large quantity (extra)", "R044",
+             "You are the owner. You really want 50 Parachute 500 ml for the wedding season. When the agent repeats the number, "
+             "confirm 'haan, pachaas hi'. Decline other suggestions. Confirm when read back.",
+             lambda s, a: _c(any(t["result"].get("error") == "UNUSUALLY_LARGE" for t in set_calls(s, "P001"))
+                             and qty(s, "P001") == 50 and confirmed(s),
+                             f"flagged={any(t['result'].get('error') == 'UNUSUALLY_LARGE' for t in set_calls(s, 'P001'))}, "
+                             f"P001={qty(s, 'P001')}, status={s.order.status}"),
+             script=("Haan ji, main hi malik hoon. Parachute 500 ml ke pachaas piece bhej do.",)),
 ]
+
+
+def shared_stock_check() -> dict:
+    """CS24 (extra, deterministic): R003 and R007 share distributor D001 (13 Saffola Gold 1 L).
+    Stock confirmed for the first retailer is not offered to the second."""
+    from .inventory import Inventory
+    store = load_store()
+    inv = Inventory(store)
+    a = CallSession.start("R003", store=store, inventory=inv, persist=False)
+    a.verify_identity(True)
+    a.set_order_item("P006", 10, "piece")
+    a.read_back_order()
+    a.confirm_order("haan")
+    b = CallSession.start("R007", store=store, inventory=inv, persist=False)
+    b.verify_identity(True)
+    over = b.set_order_item("P006", 5, "piece")
+    left = inv.available("D001", "P006")
+    ok = a.order.status == "CONFIRMED" and over["ok"] is False and left == 3
+    return {"id": "CS24", "name": "Shared distributor stock across two retailers (extra)", "passed": ok,
+            "state_detail": f"after R003 booked 10 of 13, R007 asking 5 -> ok={over['ok']}, left={left}"}
 
 
 def dnc_precheck() -> dict:
@@ -282,6 +318,8 @@ def run_all(only: list[str] | None = None, judge: bool = True) -> list[dict]:
     client = make_client()
     llm.set_min_interval(float(os.getenv("SCENARIO_MIN_INTERVAL", "2.5")))  # stay under the API rate limit
     results = [dnc_precheck()] if not only or "CS21" in only else []
+    if not only or "CS24" in only:
+        results.append(shared_stock_check())
     for sc in SCENARIOS:
         if only and sc.sid not in only:
             continue

@@ -1,8 +1,9 @@
 """Distributor stock with reservations.
 
-Each call session gets its own Inventory copy (cheap: 200 integers), so two
-people using the demo at once cannot drain each other's stock. In production
-this becomes an atomic decrement in Redis / the distributor DMS.
+One Inventory is shared by every call placed in the same calling day (in the app: the same browser
+session), so stock confirmed for one retailer is no longer offered to the next retailer of that
+distributor. Separate reviewers get separate copies, so they cannot drain each other's stock.
+In production this becomes an atomic decrement in Redis / the distributor DMS.
 """
 from __future__ import annotations
 
@@ -17,6 +18,13 @@ class Inventory:
     def available(self, distributor_id: str, sku_id: str) -> int:
         key = (distributor_id, sku_id)
         return max(0, self._units.get(key, 0) - self._reserved.get(key, 0))
+
+    def opening(self, distributor_id: str, sku_id: str) -> int:
+        return self._units.get((distributor_id, sku_id), 0)
+
+    @property
+    def reserved(self) -> dict[tuple[str, str], int]:
+        return dict(self._reserved)
 
     def status(self, distributor_id: str, sku_id: str) -> str:
         units = self.available(distributor_id, sku_id)

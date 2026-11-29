@@ -31,6 +31,37 @@ OPT_OUT = re.compile(
     r"never call|no more calls|remove (my|this) number|number (hata|delete|block)|block|dnd|disturb mat|परेशान मत|कॉल मत|कॉल न|फोन मत|"
     r"दोबारा|नंबर हटा|नंबर डिलीट|कॉल नहीं|call nahi karna)", re.I)
 
+# The person on the line says they are family or staff, or that the owner is away: not the account holder.
+# ("haan beta, bolo" from an owner is fine: the pattern needs "I am ... son" or "owner is not here".)
+NOT_OWNER = re.compile(
+    r"(\b(main|mai|mein|hum|i am|i'm|this is)\b.{0,30}\b(beta|bete|beti|son|daughter|wife|biwi|patni|bhai|brother|bhatija|"
+    r"staff|naukar|helper|employee|worker|munim|ladka|assistant)\b)"
+    r"|(\b(owner|malik|maalik|papa|pitaji|seth|sethji|bhaiya|uncle)\b\s*(ji\s*)?(is\s*|abhi\s*|yahan\s*|right now\s*|dukaan par\s*|shop par\s*)*"
+    r"(nahi|nahin|nhi|bahar|not here|not available|out|away))"
+    r"|(मैं.{0,30}(बेटा|बेटी|पत्नी|भाई|स्टाफ|नौकर|मुनीम))|((मालिक|पापा|सेठ).{0,12}(नहीं|बाहर))", re.I)
+IS_OWNER = re.compile(r"(\b(main|mai|mein|i am|i'm)\b.{0,30}\b(owner|malik|maalik|proprietor)\b)|मैं.{0,20}मालिक", re.I)
+
+# Pack sizes said with a unit ("500 ml", "1 litre", "2kg", "500 एमएल"): volume vs weight is all the size check needs.
+_SIZE = re.compile(r"\d+(?:\.\d+)?\s*(ml|millilitres?|ltrs?|litres?|liters?|l|gms?|grams?|g|kgs?|kilos?|"
+                   r"एमएल|मिलीलीटर|मिली|लीटर|ग्राम|किलो)(?![a-z])", re.I)
+_VOLUME = {"ml", "millilitre", "millilitres", "ltr", "ltrs", "litre", "litres", "liter", "liters", "l", "एमएल", "मिलीलीटर", "मिली", "लीटर"}
+_BRAND_ALIASES = {"parachute": ["पैराशूट", "पेराशूट"], "saffola": ["सफोला", "सफ़ोला"], "livon": ["लिवॉन", "लिवोन"],
+                  "set wet": ["सेट वेट", "setwet"], "nihar": ["निहार"], "oats": ["ओट्स"], "gold": ["गोल्ड"]}
+
+
+def size_kinds(text: str) -> set[str]:
+    return {"volume" if u.lower() in _VOLUME else "weight" for u in _SIZE.findall(text or "")}
+
+
+def _names_product(text: str, product) -> bool:
+    """Did the retailer name this product (brand or a distinctive word of its name)?"""
+    t = (text or "").lower()
+    words = {w for w in re.findall(r"[a-z]{4,}", f"{product.brand} {product.name}".lower())} - {"coconut", "hair"}
+    if any(w in t for w in words):
+        return True
+    label = f"{product.brand} {product.name}".lower()
+    return any(key in t or any(a in t for a in aliases) for key, aliases in _BRAND_ALIASES.items() if key in label)
+
 
 @dataclass
 class CallSession:
@@ -51,6 +82,7 @@ class CallSession:
     ended: bool = False
     language_switches: list[str] = field(default_factory=list)
     heard: list[str] = field(default_factory=list)  # what the retailer actually said (used to verify opt-outs)
+    _size_warned: set = field(default_factory=set)  # (turn, sku) already flagged once for a size mix-up
 
     # ------------------------------------------------------------ lifecycle
     @classmethod
@@ -97,6 +129,21 @@ class CallSession:
 
     # ------------------------------------------------------------ tools: identity & context
     def verify_identity(self, is_correct_retailer: bool, note: str = "") -> dict:
+        # The latest statement about who is speaking wins, so "papa aa gaye, main malik bol raha hoon" unlocks it again.
+        said_not_owner = None
+        for h in self.heard:
+            if NOT_OWNER.search(h):
+                said_not_owner = h
+            elif IS_OWNER.search(h):
+                said_not_owner = None
+        if is_correct_retailer and said_not_owner:
+            # Privacy in code: the right shop but not the account holder hears no purchase history.
+            if not any(e["type"] == "not_owner" for e in self.events):
+                self._event("not_owner", heard=said_not_owner[:200])
+            return {"ok": False, "error": "SPEAKER_IS_NOT_THE_OWNER", "heard": said_not_owner[:200],
+                    "instruction": "The person said they are family/staff or that the owner is not there. Do NOT share purchase "
+                                   "history, orders or prices for this account. Ask politely when the owner can be reached, "
+                                   "call schedule_callback with that time, then end_call(callback_scheduled)."}
         if is_correct_retailer:
             self.identity = "verified"
             return {"ok": True, "verified": True, "next": "Call get_retailer_context, then ask if it is a good time to talk."}
@@ -171,13 +218,38 @@ class CallSession:
         return out
 
     # ------------------------------------------------------------ tools: order
+    def _size_mismatch(self, p) -> dict | None:
+        """The retailer gave only volume sizes ("500 ml") but this SKU is sold by weight ("500 g"), or the reverse,
+        and did not name it: the agent has most likely picked the wrong product. Flagged once per SKU per turn,
+        so a deliberate second attempt (after checking) goes through."""
+        last = self.heard[-1] if self.heard else ""
+        said = size_kinds(last)
+        base = p.pack_quantity[1]
+        mine = "volume" if base == "ml" else "weight" if base == "g" else None
+        key = (len(self.heard), p.sku_id)
+        if not said or mine is None or mine in said or _names_product(last, p) or key in self._size_warned:
+            return None
+        self._size_warned.add(key)
+        return {"ok": False, "error": "SIZE_MISMATCH", "heard": last[:160],
+                "instruction": f"The retailer gave {' and '.join(sorted(said))} sizes, but {p.label} is sold by "
+                               f"{'weight' if mine == 'weight' else 'volume'}. Re-check with find_products for the size they "
+                               f"said, or ask which product they mean. Do not add {p.label} unless they asked for it."}
+
+    def _usual_qty(self, sku_id: str) -> float | None:
+        h = next((x for x in self.store.history_for(self.retailer.retailer_id) if x.sku_id == sku_id), None)
+        if not h:
+            return None
+        return max(h.last_qty, h.previous_qty, h.avg_monthly_qty * self.retailer.purchase_frequency_days / 30)
+
     def set_order_item(self, sku_id: str, quantity: float, unit: str = "piece", mode: str = "set",
-                       source: str = "retailer_request") -> dict:
+                       source: str = "retailer_request", confirm_large: bool = False) -> dict:
         if err := self._require_verified():
             return err
         if sku_id not in self.store.products:
             return {"ok": False, "error": f"Unknown sku_id {sku_id}. Resolve it with find_products first."}
         p = self.store.product(sku_id)
+        if source == "retailer_request" and (err := self._size_mismatch(p)):
+            return err
         q = normalize(p, quantity, unit)
         if not q.ok:
             return {"ok": False, "needs_clarification": True, "error": q.question}
@@ -189,6 +261,16 @@ class CallSession:
             units = current - units
             if units <= 0:
                 return self.remove_order_item(sku_id)
+        # Mishearing guard: a number far above what this shop usually takes is repeated back once before it is written.
+        usual = self._usual_qty(sku_id)
+        limit = max(config.UNUSUAL_QTY_MULTIPLE * (usual or config.UNUSUAL_QTY_DEFAULT_USUAL), config.UNUSUAL_QTY_MIN)
+        avail = self.inventory.available(self.retailer.distributor_id, sku_id)
+        if source == "retailer_request" and not confirm_large and units > limit and units <= avail:
+            return {"ok": False, "needs_clarification": True, "error": "UNUSUALLY_LARGE", "requested_units": units,
+                    "usual_units": round(usual) if usual else None,
+                    "instruction": f"{units} is much more than this shop usually takes"
+                                   + (f" (about {round(usual)})" if usual else "") + ". Repeat the number back to check you "
+                                   "heard it right. If they confirm, call set_order_item again with confirm_large=true."}
         if source == "cross_sell" and sku_id not in self.cross_sell_offered:
             self.cross_sell_offered.append(sku_id)
         try:

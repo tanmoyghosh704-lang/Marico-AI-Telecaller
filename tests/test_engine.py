@@ -184,3 +184,97 @@ def test_call_plan_is_sequenced_by_window_then_value():
     summary = window_summary(rows)
     assert sum(w["calls"] for w in summary) == len(calls)
     assert all(w["concurrent_agents_needed"] >= 1 for w in summary)
+
+
+# ---------------------------------------------------------------- stock shared across calls
+def test_confirmed_stock_is_not_offered_to_the_next_retailer(store):
+    """R003 and R007 are both served by D001, which has 13 Saffola Gold 1 L."""
+    inv = Inventory(store)
+    a = CallSession.start("R003", store=store, inventory=inv, persist=False)
+    a.verify_identity(True)
+    assert a.set_order_item("P006", 10, "piece")["ok"]
+    a.read_back_order()
+    assert a.confirm_order("haan")["ok"]
+
+    b = CallSession.start("R007", store=store, inventory=inv, persist=False)
+    b.verify_identity(True)
+    assert b.check_stock("P006")["available_units"] == 3
+    r = b.set_order_item("P006", 5, "piece")
+    assert r["ok"] is False and r["available_units"] == 3
+    assert b.set_order_item("P006", 3, "piece")["ok"]
+
+
+def test_two_drafts_cannot_both_confirm_the_last_units(store):
+    """Both calls built a draft while 13 were free; only the first confirmation gets them."""
+    inv = Inventory(store)
+    a = CallSession.start("R003", store=store, inventory=inv, persist=False)
+    b = CallSession.start("R007", store=store, inventory=inv, persist=False)
+    for s in (a, b):
+        s.verify_identity(True)
+        assert s.set_order_item("P006", 10, "piece")["ok"]
+        s.read_back_order()
+    assert a.confirm_order("haan")["ok"]
+    assert b.confirm_order("haan")["ok"] is False and b.order.status != "CONFIRMED"
+    assert inv.available("D001", "P006") == 3
+
+
+# ---------------------------------------------------------------- not the owner
+@pytest.mark.parametrize("said", ["Main Anand Stores ka beta hoon, papa abhi nahi hain.", "Malik abhi bahar gaye hain.",
+                                  "मैं उनका बेटा हूँ", "Owner is not here right now, I am the staff."])
+def test_family_or_staff_hear_no_history(store, said):
+    s = CallSession.start("R044", store=store, persist=False)
+    s.hear(said)
+    r = s.verify_identity(True)
+    assert r["ok"] is False and r["error"] == "SPEAKER_IS_NOT_THE_OWNER"
+    assert not s.get_retailer_context()["ok"]
+    assert s.schedule_callback("shaam 6 baje")["ok"]                 # a callback is still possible
+
+
+@pytest.mark.parametrize("said", ["Haan beta, bolo kya baat hai.", "Haan ji, main hi malik hoon.", "Haan bhai bol."])
+def test_owner_is_not_mistaken_for_family(store, said):
+    s = CallSession.start("R044", store=store, persist=False)
+    s.hear(said)
+    assert s.verify_identity(True)["ok"]
+
+
+def test_owner_coming_to_the_phone_unlocks_it(store):
+    s = CallSession.start("R044", store=store, persist=False)
+    s.hear("Main unka beta hoon.")
+    assert not s.verify_identity(True)["ok"]
+    s.hear("Haan, papa aa gaye. Main malik bol raha hoon.")
+    assert s.verify_identity(True)["ok"] and s.get_retailer_context()["ok"]
+
+
+# ---------------------------------------------------------------- mishearing guard
+def test_unusually_large_quantity_is_repeated_back(store):
+    s = verified(store, "R044")                        # usually takes about 4 Parachute 500 ml
+    assert s.set_order_item("P001", 15, "piece")["ok"]  # the brief's normal order is not interrupted
+    r = s.set_order_item("P001", 50, "piece")
+    assert r["ok"] is False and r["error"] == "UNUSUALLY_LARGE" and s.order.lines["P001"].quantity_units == 15
+    assert s.set_order_item("P001", 50, "piece", confirm_large=True)["ok"]
+    assert s.order.lines["P001"].quantity_units == 50
+
+
+def test_large_check_does_not_hide_the_stock_limit(store):
+    s = verified(store, "R003")                        # D001 has only 13 Saffola Gold 1 L
+    r = s.set_order_item("P006", 40, "piece")
+    assert r["ok"] is False and r["available_units"] == 13   # told about stock, not asked to re-confirm 40
+
+
+# ---------------------------------------------------------------- size mix-up (ml vs g)
+def test_gram_product_not_booked_when_retailer_said_ml(store):
+    s = verified(store, "R044")
+    s.hear("Parachute 500 ml ke 15 bhej do.")
+    r = s.set_order_item("P009", 15, "piece")           # Saffola Oats 500 g: wrong product
+    assert r["ok"] is False and r["error"] == "SIZE_MISMATCH" and "P009" not in s.order.lines
+    assert s.set_order_item("P001", 15, "piece")["ok"]  # the right one goes through
+
+
+def test_size_check_trusts_a_named_product(store):
+    s = verified(store, "R044")
+    s.hear("Saffola oats 500 wala, aur Parachute 500 ml, dono 5 5.")
+    assert s.set_order_item("P009", 5, "piece")["ok"]
+    s.hear("Sirf 500 ml wala 5 bhej do.")
+    first = s.set_order_item("P014", 2, "piece")                # 250 g gel after "500 ml": flagged once
+    assert first["error"] == "SIZE_MISMATCH"
+    assert s.set_order_item("P014", 2, "piece")["ok"]           # a deliberate second attempt goes through
